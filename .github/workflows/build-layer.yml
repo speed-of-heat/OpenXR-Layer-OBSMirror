@@ -1,0 +1,65 @@
+# Unofficial community build of the OpenXR API layer only (no OBS plugin,
+# Control Center or installer). Builds on every push to community-build;
+# publishes a pre-release only when a v*-pr27.* tag is pushed.
+name: Build layer (community)
+
+on:
+  push:
+    branches: [community-build]
+    tags: ['v*-pr27.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore NuGet packages
+        run: nuget restore OpenXR-Layer-OBSMirror.sln -PackagesDirectory packages
+
+      - name: Build layer (x64 Release)
+        run: >
+          msbuild XR_APILAYER_NOVENDOR_OBSMirror\XR_APILAYER_NOVENDOR_OBSMirror.vcxproj
+          /m /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=${{ github.workspace }}\
+
+      - name: Collect layer files
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Recurse -Filter XR_APILAYER_NOVENDOR_OBSMirror.dll |
+            Where-Object { $_.FullName -match '\\x64\\Release\\' } | Select-Object -First 1
+          if (-not $dll) { throw 'Layer DLL not found' }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $dll.FullName out\
+          Copy-Item XR_APILAYER_NOVENDOR_OBSMirror\XR_APILAYER_NOVENDOR_OBSMirror.json out\
+          $pdb = Join-Path $dll.DirectoryName 'XR_APILAYER_NOVENDOR_OBSMirror.pdb'
+          if (Test-Path $pdb) { Copy-Item $pdb out\ }
+          Get-FileHash out\* -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content out\SHA256SUMS.txt
+          Get-Content out\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OBSMirror-layer-${{ github.ref_name }}-${{ github.sha }}
+          path: out\*
+
+      - name: Publish pre-release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create "${{ github.ref_name }}" out\* --prerelease `
+            --title "${{ github.ref_name }} (UNOFFICIAL community build)" `
+            --notes-file .github/community-build-notes.md

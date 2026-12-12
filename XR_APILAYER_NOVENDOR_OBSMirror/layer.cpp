@@ -422,6 +422,13 @@ namespace {
             TraceLoggingWrite(g_traceProvider, "xrDestroySwapchain", TLXArg(swapchain, "Swapchain"));
 
             Log("xrDestroySwapchain %p\n", swapchain);
+            // The mirror copies out of D3D12 swapchain images on the app's
+            // queue. Make sure none of those copies is still in flight before
+            // the runtime frees the images and we free the command lists that
+            // reference them (#27 follow-up: GPU hang at stage end in WRC).
+            if (isSwapchainHandled(swapchain) && _xrGraphicsAPI == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) {
+                drainMirrorCopies(swapchain);
+            }
             const XrResult result = OpenXrApi::xrDestroySwapchain(swapchain);
             if (XR_SUCCEEDED(result) && isSwapchainHandled(swapchain)) {
                 if (_mirror) {
@@ -431,6 +438,39 @@ namespace {
             }
 
             return result;
+        }
+
+        // Waits (bounded) for every mirror copy recorded against this
+        // swapchain to finish on the GPU, and logs what it found.
+        void drainMirrorCopies(XrSwapchain swapchain) {
+            auto& state = _swapchains[swapchain];
+            uint32_t pending = 0;
+            uint32_t timedOut = 0;
+            for (size_t i = 0; i < state._frameFences.size(); ++i) {
+                if (!state._frameFences[i] || i >= state._fenceValues.size() || i >= state._frameFenceEvents.size())
+                    continue;
+                if (state._frameFences[i]->GetCompletedValue() >= state._fenceValues[i])
+                    continue;
+                ++pending;
+                if (!WaitForFence(state._frameFences[i].Get(), state._fenceValues[i], state._frameFenceEvents[i].get()))
+                    ++timedOut;
+            }
+            if (state._copyFence && state._copyFence->GetCompletedValue() < state._copyFenceValue) {
+                ++pending;
+                UniqueHandle event;
+                event.reset(CreateEvent(nullptr, FALSE, FALSE, nullptr));
+                if (!event || !WaitForFence(state._copyFence.Get(), state._copyFenceValue, event.get()))
+                    ++timedOut;
+            }
+            Log("Teardown of mirrored swapchain %p (%ux%u format %d): %u mirror copies in flight, %u timed out; "
+                "quad layers %s\n",
+                swapchain,
+                state._createInfo.width,
+                state._createInfo.height,
+                static_cast<int>(state._createInfo.format),
+                pending,
+                timedOut,
+                _mirrorQuadLayers ? "included" : "hidden");
         }
 
         XrResult xrEnumerateSwapchainImages(XrSwapchain swapchain,
