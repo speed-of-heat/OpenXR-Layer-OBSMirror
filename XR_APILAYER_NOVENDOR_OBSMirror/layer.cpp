@@ -429,7 +429,19 @@ namespace {
             if (isSwapchainHandled(swapchain) && _xrGraphicsAPI == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) {
                 drainMirrorCopies(swapchain);
             }
+            const bool tracedDestroy = isSwapchainHandled(swapchain);
+            const ULONGLONG destroyStart = GetTickCount64();
             const XrResult result = OpenXrApi::xrDestroySwapchain(swapchain);
+            if (tracedDestroy) {
+                Log("[trace] runtime xrDestroySwapchain %p returned %d after %llu ms (t=%llu)\n",
+                    swapchain,
+                    static_cast<int>(result),
+                    GetTickCount64() - destroyStart,
+                    GetTickCount64());
+                // Follow the next few frames after a mirrored swapchain goes away
+                // (stage-end GPU hang investigation, #28).
+                _traceEndFrames = kTraceEndFramesAfterDestroy;
+            }
             if (XR_SUCCEEDED(result) && isSwapchainHandled(swapchain)) {
                 if (_mirror) {
                     _mirror->removeSwapchain(swapchain);
@@ -932,6 +944,26 @@ namespace {
             if (frameEndInfo->type != XR_TYPE_FRAME_END_INFO) {
                 return XR_ERROR_VALIDATION_FAILURE;
             }
+            const ULONGLONG traceStart = _traceEndFrames ? GetTickCount64() : 0;
+            if (_traceEndFrames) {
+                uint32_t projCount = 0;
+                uint32_t quadCount = 0;
+                for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
+                    const auto* hdr = frameEndInfo->layers[i];
+                    if (hdr && hdr->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION)
+                        ++projCount;
+                    else if (hdr && hdr->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
+                        ++quadCount;
+                }
+                Log("[trace] xrEndFrame enter (%u traced frames left): %u layers, %u projection, %u quad, "
+                    "%zu mirrored swapchains tracked (t=%llu)\n",
+                    _traceEndFrames,
+                    frameEndInfo->layerCount,
+                    projCount,
+                    quadCount,
+                    _swapchains.size(),
+                    traceStart);
+            }
 
             if (_mirror) {
                 _mirror->checkOBSRunning();
@@ -1131,7 +1163,16 @@ namespace {
                 submitInfo = &patchedFrameEndInfo;
             }
 
-            return OpenXrApi::xrEndFrame(session, submitInfo);
+            if (_traceEndFrames)
+                Log("[trace] xrEndFrame mirror work done after %llu ms, calling runtime\n", GetTickCount64() - traceStart);
+            const XrResult endResult = OpenXrApi::xrEndFrame(session, submitInfo);
+            if (_traceEndFrames) {
+                Log("[trace] runtime xrEndFrame returned %d, frame total %llu ms\n",
+                    static_cast<int>(endResult),
+                    GetTickCount64() - traceStart);
+                --_traceEndFrames;
+            }
+            return endResult;
         }
 
       private:
@@ -1809,6 +1850,9 @@ namespace {
 
         std::vector<XrViewConfigurationView> _xrViewsList{};
         std::vector<XrCompositionLayerProjectionView> _projectionViews{};
+        // Frames still to trace after a mirrored swapchain was destroyed.
+        static constexpr uint32_t kTraceEndFramesAfterDestroy = 10;
+        uint32_t _traceEndFrames = 0;
 
         // The runtime's recommended per-eye size before overscan scaled it,
         // published for the Control Center's recording-shape calculation.
