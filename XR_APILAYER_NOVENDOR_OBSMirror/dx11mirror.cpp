@@ -589,6 +589,11 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
         return _d3d11MirrorDevice ? _d3d11MirrorDevice->GetDeviceRemovedReason() : S_OK;
     }
 
+    void D3D11Mirror::mirrorProgress(UINT64& signalled, UINT64& completed) const {
+        signalled = _obsCopyFence ? _frameCounter : 0;
+        completed = _obsCopyFence ? _obsCopyFence->GetCompletedValue() : 0;
+    }
+
     void D3D11Mirror::removeSwapchain(const XrSwapchain swapchain) {
         _sourceData.erase(swapchain);
     }

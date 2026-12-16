@@ -359,6 +359,9 @@ namespace {
                     _d3d11Device = nullptr;
                     _d3d12Device = nullptr;
                     _d3d12CommandQueue = nullptr;
+                    _progressFence.Reset();
+                    _progressValue = 0;
+                    _frameRingCount = 0;
                     _xrGraphicsAPI = XR_TYPE_UNKNOWN;
                 }
             }
@@ -431,6 +434,8 @@ namespace {
             }
             const bool tracedDestroy = isSwapchainHandled(swapchain);
             const bool wasBlendedQuad = tracedDestroy && _swapchains[swapchain]._blendedAsQuad;
+            if (wasBlendedQuad)
+                dumpFrameRing(swapchain);
             const ULONGLONG destroyStart = GetTickCount64();
             const XrResult result = OpenXrApi::xrDestroySwapchain(swapchain);
             if (tracedDestroy) {
@@ -486,6 +491,62 @@ namespace {
                 pending,
                 timedOut,
                 _mirrorQuadLayers ? "included" : "hidden");
+        }
+
+        // Per-frame GPU progress, kept for the last ~5 s and dumped when a
+        // quad-composited swapchain is destroyed (#28: shows when the GPU
+        // actually stopped advancing, which a TDR only reports ~2 s later).
+        // "app" is a fence the layer signals on the game's D3D12 queue each
+        // frame; "mirror" is the mirror device's existing publish fence.
+        void recordFrameProgress(ULONGLONG tick, const XrFrameEndInfo* frameEndInfo) {
+            FrameRecord rec{};
+            rec.tick = tick;
+            for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
+                const auto* hdr = frameEndInfo->layers[i];
+                if (hdr && hdr->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION)
+                    ++rec.projLayers;
+                else if (hdr && hdr->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
+                    ++rec.quadLayers;
+            }
+            if (_xrGraphicsAPI == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR && _d3d12Device && _d3d12CommandQueue) {
+                if (!_progressFence &&
+                    FAILED(_d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&_progressFence))))
+                    _progressFence = nullptr;
+                if (_progressFence) {
+                    rec.appCompleted = _progressFence->GetCompletedValue();
+                    _d3d12CommandQueue->Signal(_progressFence.Get(), ++_progressValue);
+                    rec.appSignalled = _progressValue;
+                }
+            }
+            if (_mirror)
+                _mirror->mirrorProgress(rec.mirrorSignalled, rec.mirrorCompleted);
+            _frameRing[_frameRingNext] = rec;
+            _frameRingNext = (_frameRingNext + 1) % kFrameRingSize;
+            if (_frameRingCount < kFrameRingSize)
+                ++_frameRingCount;
+        }
+
+        void dumpFrameRing(XrSwapchain swapchain) {
+            const ULONGLONG now = GetTickCount64();
+            Log("[ring] last %u frames before teardown of quad swapchain %p (t=%llu). "
+                "Columns: t, age ms, proj, quad, app GPU done/signalled (lag), mirror GPU done/signalled (lag)\n",
+                _frameRingCount,
+                swapchain,
+                now);
+            for (uint32_t n = 0; n < _frameRingCount; ++n) {
+                const FrameRecord& r = _frameRing[(_frameRingNext + kFrameRingSize - _frameRingCount + n) % kFrameRingSize];
+                Log("[ring] %llu %llu %u %u %llu/%llu (%lld) %llu/%llu (%lld)\n",
+                    r.tick,
+                    now - r.tick,
+                    r.projLayers,
+                    r.quadLayers,
+                    r.appCompleted,
+                    r.appSignalled,
+                    static_cast<long long>(r.appSignalled - r.appCompleted),
+                    r.mirrorCompleted,
+                    r.mirrorSignalled,
+                    static_cast<long long>(r.mirrorSignalled - r.mirrorCompleted));
+            }
         }
 
         XrResult xrEnumerateSwapchainImages(XrSwapchain swapchain,
@@ -1170,14 +1231,17 @@ namespace {
             }
 
             const ULONGLONG traceMirrorDone = GetTickCount64();
+            recordFrameProgress(traceStart, frameEndInfo);
             const XrResult endResult = OpenXrApi::xrEndFrame(session, submitInfo);
             if (tracing) {
                 const HRESULT appRemoved = _d3d12Device   ? _d3d12Device->GetDeviceRemovedReason()
                                            : _d3d11Device ? _d3d11Device->GetDeviceRemovedReason()
                                                           : S_OK;
                 const HRESULT mirrorRemoved = _mirror ? _mirror->mirrorDeviceRemovedReason() : S_OK;
+                const FrameRecord& rec = _frameRing[(_frameRingNext + kFrameRingSize - 1) % kFrameRingSize];
                 Log("[trace] frame t=%llu: %u layers (%u proj, %u quad), mirror %llu ms, runtime %llu ms, "
-                    "xrEndFrame %d, app device 0x%08x, mirror device 0x%08x, out-of-window quad copies %u\n",
+                    "xrEndFrame %d, app device 0x%08x, mirror device 0x%08x, out-of-window quad copies %u, "
+                    "app GPU %llu/%llu, mirror GPU %llu/%llu\n",
                     traceStart,
                     frameEndInfo->layerCount,
                     traceProj,
@@ -1187,7 +1251,11 @@ namespace {
                     static_cast<int>(endResult),
                     static_cast<unsigned>(appRemoved),
                     static_cast<unsigned>(mirrorRemoved),
-                    _outOfWindowQuadCopies);
+                    _outOfWindowQuadCopies,
+                    rec.appCompleted,
+                    rec.appSignalled,
+                    rec.mirrorCompleted,
+                    rec.mirrorSignalled);
             }
             return endResult;
         }
@@ -1869,6 +1937,21 @@ namespace {
 
         std::vector<XrViewConfigurationView> _xrViewsList{};
         std::vector<XrCompositionLayerProjectionView> _projectionViews{};
+        struct FrameRecord {
+            ULONGLONG tick = 0;
+            uint32_t projLayers = 0;
+            uint32_t quadLayers = 0;
+            UINT64 appSignalled = 0;
+            UINT64 appCompleted = 0;
+            UINT64 mirrorSignalled = 0;
+            UINT64 mirrorCompleted = 0;
+        };
+        static constexpr uint32_t kFrameRingSize = 600; // ~5 s at 120 Hz
+        std::vector<FrameRecord> _frameRing = std::vector<FrameRecord>(kFrameRingSize);
+        uint32_t _frameRingNext = 0;
+        uint32_t _frameRingCount = 0;
+        ComPtr<ID3D12Fence> _progressFence;
+        UINT64 _progressValue = 0;
         // Trace every xrEndFrame until this tick after a swapchain is destroyed.
         ULONGLONG _traceUntilTick = 0;
         uint32_t _outOfWindowQuadCopies = 0;

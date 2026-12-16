@@ -44,6 +44,8 @@ namespace Mirror
         bool enabled() const;
         // S_OK while the mirror's own D3D11 device is healthy.
         HRESULT mirrorDeviceRemovedReason() const;
+        // Mirror GPU progress: last publish-fence value signalled, and completed.
+        void mirrorProgress(UINT64& signalled, UINT64& completed) const;
 
         void flush();
 
