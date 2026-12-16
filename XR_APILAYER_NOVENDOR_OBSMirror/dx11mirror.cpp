@@ -585,6 +585,10 @@ float4 ps_quad(psIn inputPS) : SV_TARGET
         _sourceData[swapchain] = std::move(srcData);
     }
 
+    HRESULT D3D11Mirror::mirrorDeviceRemovedReason() const {
+        return _d3d11MirrorDevice ? _d3d11MirrorDevice->GetDeviceRemovedReason() : S_OK;
+    }
+
     void D3D11Mirror::removeSwapchain(const XrSwapchain swapchain) {
         _sourceData.erase(swapchain);
     }

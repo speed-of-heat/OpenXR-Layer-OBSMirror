@@ -430,17 +430,20 @@ namespace {
                 drainMirrorCopies(swapchain);
             }
             const bool tracedDestroy = isSwapchainHandled(swapchain);
+            const bool wasBlendedQuad = tracedDestroy && _swapchains[swapchain]._blendedAsQuad;
             const ULONGLONG destroyStart = GetTickCount64();
             const XrResult result = OpenXrApi::xrDestroySwapchain(swapchain);
             if (tracedDestroy) {
-                Log("[trace] runtime xrDestroySwapchain %p returned %d after %llu ms (t=%llu)\n",
+                Log("[trace] runtime xrDestroySwapchain %p returned %d after %llu ms (t=%llu)%s\n",
                     swapchain,
                     static_cast<int>(result),
                     GetTickCount64() - destroyStart,
-                    GetTickCount64());
-                // Follow the next few frames after a mirrored swapchain goes away
-                // (stage-end GPU hang investigation, #28).
-                _traceEndFrames = kTraceEndFramesAfterDestroy;
+                    GetTickCount64(),
+                    wasBlendedQuad ? "; was composited as a quad, tracing 3 s" : "");
+                // Follow the frames after a swapchain goes away (stage-end GPU
+                // hang investigation, #28). A GPU hang is only reported after
+                // the TDR delay (2 s by default), so cover 3 s after quads.
+                _traceUntilTick = std::max(_traceUntilTick, GetTickCount64() + (wasBlendedQuad ? 3000ull : 150ull));
             }
             if (XR_SUCCEEDED(result) && isSwapchainHandled(swapchain)) {
                 if (_mirror) {
@@ -944,25 +947,18 @@ namespace {
             if (frameEndInfo->type != XR_TYPE_FRAME_END_INFO) {
                 return XR_ERROR_VALIDATION_FAILURE;
             }
-            const ULONGLONG traceStart = _traceEndFrames ? GetTickCount64() : 0;
-            if (_traceEndFrames) {
-                uint32_t projCount = 0;
-                uint32_t quadCount = 0;
+            const ULONGLONG traceStart = GetTickCount64();
+            const bool tracing = traceStart < _traceUntilTick;
+            uint32_t traceProj = 0;
+            uint32_t traceQuads = 0;
+            if (tracing) {
                 for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
                     const auto* hdr = frameEndInfo->layers[i];
                     if (hdr && hdr->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION)
-                        ++projCount;
+                        ++traceProj;
                     else if (hdr && hdr->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
-                        ++quadCount;
+                        ++traceQuads;
                 }
-                Log("[trace] xrEndFrame enter (%u traced frames left): %u layers, %u projection, %u quad, "
-                    "%zu mirrored swapchains tracked (t=%llu)\n",
-                    _traceEndFrames,
-                    frameEndInfo->layerCount,
-                    projCount,
-                    quadCount,
-                    _swapchains.size(),
-                    traceStart);
             }
 
             if (_mirror) {
@@ -1128,10 +1124,20 @@ namespace {
                                 if (swapchainState._lastAcquiredIndex != swapchainState._lastCopiedIndex) {
                                     // Probably missed an update to swap chain whilst waiting for OBS plugin
                                     // Swapchains don't need to be updated every frame so just copy the last one aquired
+                                    // Copies the newest image outside its acquire/release
+                                    // window; counted and logged for #28.
+                                    ++_outOfWindowQuadCopies;
+                                    if (_outOfWindowQuadCopies <= 20 || GetTickCount64() < _traceUntilTick)
+                                        Log("[trace] out-of-window quad copy #%u: swapchain %p image %u (last copied %d)\n",
+                                            _outOfWindowQuadCopies,
+                                            quadLayer->subImage.swapchain,
+                                            swapchainState._lastAcquiredIndex,
+                                            static_cast<int>(swapchainState._lastCopiedIndex));
                                     updateSwapChainImages(quadLayer->subImage.swapchain, nullptr, false);
                                 }
                                 if (swapchainState._dx11LastTexture || swapchainState._dx12LastTexture) {
                                     if (projView) {
+                                        swapchainState._blendedAsQuad = true;
                                         _mirror->Blend(projView,
                                                        quadFov,
                                                        quadLayer,
@@ -1163,14 +1169,25 @@ namespace {
                 submitInfo = &patchedFrameEndInfo;
             }
 
-            if (_traceEndFrames)
-                Log("[trace] xrEndFrame mirror work done after %llu ms, calling runtime\n", GetTickCount64() - traceStart);
+            const ULONGLONG traceMirrorDone = GetTickCount64();
             const XrResult endResult = OpenXrApi::xrEndFrame(session, submitInfo);
-            if (_traceEndFrames) {
-                Log("[trace] runtime xrEndFrame returned %d, frame total %llu ms\n",
+            if (tracing) {
+                const HRESULT appRemoved = _d3d12Device   ? _d3d12Device->GetDeviceRemovedReason()
+                                           : _d3d11Device ? _d3d11Device->GetDeviceRemovedReason()
+                                                          : S_OK;
+                const HRESULT mirrorRemoved = _mirror ? _mirror->mirrorDeviceRemovedReason() : S_OK;
+                Log("[trace] frame t=%llu: %u layers (%u proj, %u quad), mirror %llu ms, runtime %llu ms, "
+                    "xrEndFrame %d, app device 0x%08x, mirror device 0x%08x, out-of-window quad copies %u\n",
+                    traceStart,
+                    frameEndInfo->layerCount,
+                    traceProj,
+                    traceQuads,
+                    traceMirrorDone - traceStart,
+                    GetTickCount64() - traceMirrorDone,
                     static_cast<int>(endResult),
-                    GetTickCount64() - traceStart);
-                --_traceEndFrames;
+                    static_cast<unsigned>(appRemoved),
+                    static_cast<unsigned>(mirrorRemoved),
+                    _outOfWindowQuadCopies);
             }
             return endResult;
         }
@@ -1189,6 +1206,8 @@ namespace {
             std::vector<XrSwapchainImageD3D12KHR> _dx12SurfaceImages;
             std::deque<uint32_t> _acquiredIndices;
             uint32_t _lastAcquiredIndex = UINT32_MAX;
+            // Set once the mirror has composited this swapchain as a quad.
+            bool _blendedAsQuad = false;
             uint32_t _lastCopiedIndex = UINT32_MAX;
             ComPtr<ID3D11Texture2D> _dx11LastTexture = nullptr;
             ComPtr<IDXGIKeyedMutex> _dx11KeyedMutex = nullptr;
@@ -1850,9 +1869,9 @@ namespace {
 
         std::vector<XrViewConfigurationView> _xrViewsList{};
         std::vector<XrCompositionLayerProjectionView> _projectionViews{};
-        // Frames still to trace after a mirrored swapchain was destroyed.
-        static constexpr uint32_t kTraceEndFramesAfterDestroy = 10;
-        uint32_t _traceEndFrames = 0;
+        // Trace every xrEndFrame until this tick after a swapchain is destroyed.
+        ULONGLONG _traceUntilTick = 0;
+        uint32_t _outOfWindowQuadCopies = 0;
 
         // The runtime's recommended per-eye size before overscan scaled it,
         // published for the Control Center's recording-shape calculation.

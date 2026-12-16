@@ -42,6 +42,8 @@ namespace Mirror
         void notifyFenceValue(const XrSwapchain swapchain, const UINT64 value);
 
         bool enabled() const;
+        // S_OK while the mirror's own D3D11 device is healthy.
+        HRESULT mirrorDeviceRemovedReason() const;
 
         void flush();
 
