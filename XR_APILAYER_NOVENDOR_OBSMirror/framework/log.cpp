@@ -22,6 +22,8 @@
 
 #include "pch.h"
 
+#include <mutex>
+
 namespace {
     constexpr uint32_t k_maxLoggedErrors = 100;
     uint32_t g_globalErrorCount = 0;
@@ -40,11 +42,17 @@ namespace LAYER_NAMESPACE::log {
     namespace {
 
         // Utility logging function.
+        std::mutex g_logMutex;
+
         void InternalLog(const char* fmt, va_list va) {
+            // The diagnostic watchdog thread logs too, so serialize writers.
+            std::lock_guard<std::mutex> lock(g_logMutex);
             const std::time_t now = std::time(nullptr);
+            std::tm localNow{};
+            localtime_s(&localNow, &now);
 
             char buf[1024];
-            size_t offset = std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %z: ", std::localtime(&now));
+            size_t offset = std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %z: ", &localNow);
             vsnprintf_s(buf + offset, sizeof(buf) - offset, _TRUNCATE, fmt, va);
             OutputDebugStringA(buf);
             if (logStream.is_open()) {

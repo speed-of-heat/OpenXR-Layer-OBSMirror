@@ -74,3 +74,6 @@ using Microsoft::WRL::ComPtr;
 
 // FMT formatter.
 #include <fmt/format.h>
+#include <atomic>
+#include <mutex>
+#include <thread>

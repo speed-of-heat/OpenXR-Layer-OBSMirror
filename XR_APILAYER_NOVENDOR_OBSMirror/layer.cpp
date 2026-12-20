@@ -151,7 +151,9 @@ namespace {
             }
         }
 
-        ~OpenXrLayer() override = default;
+        ~OpenXrLayer() override {
+            stopWatchdog();
+        }
 
         XrResult xrCreateInstance(const XrInstanceCreateInfo* createInfo) override {
             if (createInfo->type != XR_TYPE_INSTANCE_CREATE_INFO) {
@@ -175,6 +177,8 @@ namespace {
                 TraceLoggingWrite(
                     g_traceProvider, "xrCreateInstance", TLArg(createInfo->enabledExtensionNames[i], "ExtensionName"));
             }
+
+            enableDredIfRequested();
 
             // Needed to resolve the requested function pointers.
             OpenXrApi::xrCreateInstance(createInfo);
@@ -227,6 +231,7 @@ namespace {
                         reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(entry);
                     _d3d12Device = d3d12Bindings->device;
                     _d3d12CommandQueue = d3d12Bindings->queue;
+                    startWatchdog();
                 }
 
                 entry = entry->next;
@@ -326,6 +331,8 @@ namespace {
         XrResult xrDestroySession(XrSession session) override {
             TraceLoggingWrite(g_traceProvider, "xrDestroySession", TLXArg(session, "Session"));
             Log("xrDestroySession\n");
+            flushDeferredDestroys(session);
+            stopWatchdog();
 
             const XrResult result = OpenXrApi::xrDestroySession(session);
             if (XR_SUCCEEDED(result) && isSessionHandled(session)) {
@@ -437,6 +444,21 @@ namespace {
             if (wasBlendedQuad)
                 dumpFrameRing(swapchain);
             const ULONGLONG destroyStart = GetTickCount64();
+            const DWORD deferFrames = wasBlendedQuad ? readConfigDword(L"DiagDeferQuadDestroyFrames", 0) : 0;
+            if (deferFrames > 0) {
+                // A/B for #28: drop every mirror-side reference to this
+                // swapchain now, and only let the runtime destroy it later.
+                const XrSession owner = _swapchains[swapchain]._xrSession;
+                if (_mirror)
+                    _mirror->removeSwapchain(swapchain);
+                _swapchains.erase(swapchain);
+                _deferredDestroys.push_back({swapchain, owner, std::min<DWORD>(deferFrames, 1000)});
+                Log("[trace] deferring runtime xrDestroySwapchain %p by %u frames (mirror references released)\n",
+                    swapchain,
+                    std::min<DWORD>(deferFrames, 1000));
+                _traceUntilTick = std::max(_traceUntilTick, GetTickCount64() + 3000ull);
+                return XR_SUCCESS;
+            }
             const XrResult result = OpenXrApi::xrDestroySwapchain(swapchain);
             if (tracedDestroy) {
                 Log("[trace] runtime xrDestroySwapchain %p returned %d after %llu ms (t=%llu)%s\n",
@@ -546,6 +568,138 @@ namespace {
                     r.mirrorCompleted,
                     r.mirrorSignalled,
                     static_cast<long long>(r.mirrorSignalled - r.mirrorCompleted));
+            }
+        }
+
+        // ---- #28 diagnostics: DRED, device-removed watchdog, deferred destroy.
+
+        static void enableDredIfRequested() {
+            if (readConfigDword(L"DiagEnableDRED", 1) == 0)
+                return;
+            HMODULE d3d12 = LoadLibraryW(L"d3d12.dll");
+            auto getDebugInterface =
+                d3d12 ? reinterpret_cast<PFN_D3D12_GET_DEBUG_INTERFACE>(GetProcAddress(d3d12, "D3D12GetDebugInterface"))
+                      : nullptr;
+            ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
+            if (getDebugInterface && SUCCEEDED(getDebugInterface(IID_PPV_ARGS(&dred)))) {
+                dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                Log("[diag] D3D12 DRED enabled (auto-breadcrumbs + page faults) for devices created from now on\n");
+            } else {
+                Log("[diag] D3D12 DRED not available\n");
+            }
+        }
+
+        void startWatchdog() {
+            if (_watchdog.joinable() || readConfigDword(L"DiagWatchdog", 1) == 0)
+                return;
+            _watchdogStop = false;
+            ID3D12Device* device = _d3d12Device;
+            _watchdog = std::thread([this, device]() {
+                bool appReported = false;
+                bool mirrorReported = false;
+                while (!_watchdogStop) {
+                    const HRESULT app = device ? device->GetDeviceRemovedReason() : S_OK;
+                    if (app != S_OK && !appReported) {
+                        appReported = true;
+                        Log("[watchdog] game D3D12 device removed: 0x%08x (t=%llu)\n",
+                            static_cast<unsigned>(app),
+                            GetTickCount64());
+                        dumpDred(device);
+                    }
+                    const HRESULT mirror = _mirror ? _mirror->mirrorDeviceRemovedReason() : S_OK;
+                    if (mirror != S_OK && !mirrorReported) {
+                        mirrorReported = true;
+                        Log("[watchdog] mirror D3D11 device removed: 0x%08x (t=%llu)\n",
+                            static_cast<unsigned>(mirror),
+                            GetTickCount64());
+                    }
+                    if (appReported && mirrorReported)
+                        break;
+                    Sleep(10);
+                }
+            });
+            Log("[diag] device-removed watchdog started (10 ms poll)\n");
+        }
+
+        void stopWatchdog() {
+            _watchdogStop = true;
+            if (_watchdog.joinable())
+                _watchdog.join();
+        }
+
+        static void dumpDred(ID3D12Device* device) {
+            ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+            if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
+                Log("[dred] no DRED data on this device\n");
+                return;
+            }
+            D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
+            if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault))) {
+                Log("[dred] page fault VA 0x%016llx\n", static_cast<unsigned long long>(fault.PageFaultVA));
+                for (const auto* n = fault.pHeadExistingAllocationNode; n; n = n->pNext)
+                    Log("[dred]   existing allocation at fault VA: %ls (type %d)\n",
+                        n->ObjectNameW ? n->ObjectNameW : L"<unnamed>",
+                        static_cast<int>(n->AllocationType));
+                for (const auto* n = fault.pHeadRecentFreedAllocationNode; n; n = n->pNext)
+                    Log("[dred]   recently freed allocation at fault VA: %ls (type %d)\n",
+                        n->ObjectNameW ? n->ObjectNameW : L"<unnamed>",
+                        static_cast<int>(n->AllocationType));
+            } else {
+                Log("[dred] no page-fault output\n");
+            }
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs{};
+            if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&crumbs))) {
+                uint32_t nodes = 0;
+                for (const auto* n = crumbs.pHeadAutoBreadcrumbNode; n && nodes < 64; n = n->pNext, ++nodes) {
+                    const UINT32 done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+                    if (done >= n->BreadcrumbCount)
+                        continue; // this command list finished; not the culprit
+                    Log("[dred] incomplete command list '%ls' on queue '%ls': %u of %u ops done\n",
+                        n->pCommandListDebugNameW ? n->pCommandListDebugNameW : L"<unnamed>",
+                        n->pCommandQueueDebugNameW ? n->pCommandQueueDebugNameW : L"<unnamed>",
+                        done,
+                        n->BreadcrumbCount);
+                    const UINT32 from = done > 4 ? done - 4 : 0;
+                    for (UINT32 i = from; i < n->BreadcrumbCount && i < done + 4; ++i)
+                        Log("[dred]     op %u: %d%s\n",
+                            i,
+                            static_cast<int>(n->pCommandHistory[i]),
+                            i == done ? "  <-- first not completed" : "");
+                }
+            } else {
+                Log("[dred] no breadcrumb output\n");
+            }
+        }
+
+        void tickDeferredDestroys() {
+            for (auto it = _deferredDestroys.begin(); it != _deferredDestroys.end();) {
+                if (it->framesLeft > 0)
+                    --it->framesLeft;
+                if (it->framesLeft == 0) {
+                    const XrResult r = OpenXrApi::xrDestroySwapchain(it->swapchain);
+                    Log("[trace] deferred runtime xrDestroySwapchain %p returned %d (t=%llu)\n",
+                        it->swapchain,
+                        static_cast<int>(r),
+                        GetTickCount64());
+                    it = _deferredDestroys.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        void flushDeferredDestroys(XrSession session) {
+            for (auto it = _deferredDestroys.begin(); it != _deferredDestroys.end();) {
+                if (it->session == session) {
+                    const XrResult r = OpenXrApi::xrDestroySwapchain(it->swapchain);
+                    Log("[trace] deferred runtime xrDestroySwapchain %p flushed at session end, returned %d\n",
+                        it->swapchain,
+                        static_cast<int>(r));
+                    it = _deferredDestroys.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
 
@@ -672,6 +826,15 @@ namespace {
                         for (uint32_t i = 0; i < *imageCountOutput; ++i) {
                             swapchainState._dx12SurfaceImages[i] =
                                 reinterpret_cast<XrSwapchainImageD3D12KHR*>(images)[i];
+                            if (swapchainState._dx12SurfaceImages[i].texture) {
+                                const std::wstring name = fmt::format(L"XR swapchain {} image {} ({}x{} fmt {})",
+                                                                      static_cast<void*>(swapchain),
+                                                                      i,
+                                                                      swapchainState._createInfo.width,
+                                                                      swapchainState._createInfo.height,
+                                                                      swapchainState._createInfo.format);
+                                swapchainState._dx12SurfaceImages[i].texture->SetName(name.c_str());
+                            }
 
                             swapchainState._frameFenceEvents[i].reset(CreateEvent(nullptr, FALSE, FALSE, nullptr));
                             swapchainState._fenceValues[i] = 0;
@@ -734,6 +897,8 @@ namespace {
                             if (!swapchainState._dx12LastTexture) {
                                 return result;
                             }
+                            swapchainState._dx12LastTexture->SetName(
+                                fmt::format(L"OBSMirror copy of swapchain {}", static_cast<void*>(swapchain)).c_str());
 
                             swapchainState._sharedHandle.reset();
                             HANDLE sharedHandle = nullptr;
@@ -1233,6 +1398,7 @@ namespace {
             const ULONGLONG traceMirrorDone = GetTickCount64();
             recordFrameProgress(traceStart, frameEndInfo);
             const XrResult endResult = OpenXrApi::xrEndFrame(session, submitInfo);
+            tickDeferredDestroys();
             if (tracing) {
                 const HRESULT appRemoved = _d3d12Device   ? _d3d12Device->GetDeviceRemovedReason()
                                            : _d3d11Device ? _d3d11Device->GetDeviceRemovedReason()
@@ -1952,6 +2118,14 @@ namespace {
         uint32_t _frameRingCount = 0;
         ComPtr<ID3D12Fence> _progressFence;
         UINT64 _progressValue = 0;
+        struct DeferredDestroy {
+            XrSwapchain swapchain;
+            XrSession session;
+            DWORD framesLeft;
+        };
+        std::vector<DeferredDestroy> _deferredDestroys;
+        std::thread _watchdog;
+        std::atomic<bool> _watchdogStop{false};
         // Trace every xrEndFrame until this tick after a swapchain is destroyed.
         ULONGLONG _traceUntilTick = 0;
         uint32_t _outOfWindowQuadCopies = 0;
