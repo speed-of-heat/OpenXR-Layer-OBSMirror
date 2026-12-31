@@ -205,6 +205,10 @@ namespace {
             if (createInfo->type != XR_TYPE_SESSION_CREATE_INFO) {
                 return XR_ERROR_VALIDATION_FAILURE;
             }
+            _passthroughQuads = readConfigDword(L"DiagPassthroughQuadSwapchains", 0) != 0;
+            if (_passthroughQuads)
+                Log("[diag] DiagPassthroughQuadSwapchains on: swapchains used as quad layers are passed through "
+                    "untouched (not mirrored, no copies)\n");
 
             TraceLoggingWrite(g_traceProvider,
                               "xrCreateSession",
@@ -369,6 +373,7 @@ namespace {
                     _progressFence.Reset();
                     _progressValue = 0;
                     _frameRingCount = 0;
+                    _quadShapes.clear();
                     _xrGraphicsAPI = XR_TYPE_UNKNOWN;
                 }
             }
@@ -413,6 +418,11 @@ namespace {
             }
 
             const XrResult result = OpenXrApi::xrCreateSwapchain(session, &chainCreateInfo, swapchain);
+            if (handled && XR_SUCCEEDED(result) && _passthroughQuads && isKnownQuadShape(chainCreateInfo)) {
+                Log("Passing through swapchain %p untouched: same parameters as a swapchain already used as a quad\n",
+                    *swapchain);
+                return result;
+            }
             if (handled && XR_SUCCEEDED(result)) {
                 // On success, record the state.
                 Swapchain newSwapchain;
@@ -669,6 +679,47 @@ namespace {
                 }
             } else {
                 Log("[dred] no breadcrumb output\n");
+            }
+        }
+
+        // DiagPassthroughQuadSwapchains (#28): the first time a tracked
+        // swapchain is submitted as a quad, stop mirroring it entirely and
+        // remember its creation parameters so identical ones (WRC recreates its
+        // UI quads every stage) are never tracked at all.
+        static bool sameShape(const XrSwapchainCreateInfo& a, const XrSwapchainCreateInfo& b) {
+            return a.width == b.width && a.height == b.height && a.format == b.format &&
+                   a.usageFlags == b.usageFlags && a.createFlags == b.createFlags && a.arraySize == b.arraySize &&
+                   a.mipCount == b.mipCount && a.sampleCount == b.sampleCount && a.faceCount == b.faceCount;
+        }
+
+        bool isKnownQuadShape(const XrSwapchainCreateInfo& info) const {
+            for (const auto& known : _quadShapes)
+                if (sameShape(known, info))
+                    return true;
+            return false;
+        }
+
+        void detachQuadSwapchains(const XrFrameEndInfo* frameEndInfo) {
+            for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
+                const auto* hdr = frameEndInfo->layers[i];
+                if (!hdr || hdr->type != XR_TYPE_COMPOSITION_LAYER_QUAD)
+                    continue;
+                const XrSwapchain sc = reinterpret_cast<const XrCompositionLayerQuad*>(hdr)->subImage.swapchain;
+                if (!isSwapchainHandled(sc))
+                    continue;
+                if (_xrGraphicsAPI == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR)
+                    drainMirrorCopies(sc);
+                const XrSwapchainCreateInfo info = _swapchains[sc]._createInfo;
+                if (!isKnownQuadShape(info))
+                    _quadShapes.push_back(info);
+                if (_mirror)
+                    _mirror->removeSwapchain(sc);
+                _swapchains.erase(sc);
+                Log("[diag] swapchain %p is used as a quad: detached, now passed through untouched (%ux%u fmt %d)\n",
+                    sc,
+                    info.width,
+                    info.height,
+                    static_cast<int>(info.format));
             }
         }
 
@@ -1173,6 +1224,8 @@ namespace {
             if (frameEndInfo->type != XR_TYPE_FRAME_END_INFO) {
                 return XR_ERROR_VALIDATION_FAILURE;
             }
+            if (_passthroughQuads)
+                detachQuadSwapchains(frameEndInfo);
             const ULONGLONG traceStart = GetTickCount64();
             const bool tracing = traceStart < _traceUntilTick;
             uint32_t traceProj = 0;
@@ -2124,6 +2177,8 @@ namespace {
             DWORD framesLeft;
         };
         std::vector<DeferredDestroy> _deferredDestroys;
+        bool _passthroughQuads = false;
+        std::vector<XrSwapchainCreateInfo> _quadShapes;
         std::thread _watchdog;
         std::atomic<bool> _watchdogStop{false};
         // Trace every xrEndFrame until this tick after a swapchain is destroyed.
